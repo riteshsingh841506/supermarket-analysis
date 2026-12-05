@@ -1,6 +1,8 @@
 import glob
+import hashlib
 import hmac
 import os
+import time
 
 import numpy as np
 import pandas as pd
@@ -22,16 +24,61 @@ NONE = "(none)"
 REC = "records/daily_records.csv"
 REC_COLS = ["Date", "Region", "Category", "Sales", "Profit", "Entered by"]
 
-# ---------- Sign in ----------
+# ---------- Security: roles, hashed passwords, lockout, idle timeout ----------
+IDLE_SECS, MAX_FAILS, LOCK_SECS = 30 * 60, 5, 5 * 60
+ROLES = ("admin", "staff", "viewer")
+
+
+def make_hash(pw, salt=None):
+    salt = salt or os.urandom(16).hex()
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"pbkdf2${salt}${h}"
+
+
+def check_pw(stored, pw):
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, salt, h = stored.split("$")
+            return hmac.compare_digest(make_hash(pw, salt).split("$")[2], h)
+        except Exception:
+            return False
+    return hmac.compare_digest(stored.encode(), pw.encode())
+
+
 def get_users():
     try:
-        return {str(k): str(v) for k, v in st.secrets["users"].items()}
+        raw = st.secrets["users"]
+        out = {}
+        for k in raw:
+            v = raw[k]
+            if isinstance(v, str):  # old format: name = "password"
+                out[str(k)] = {"password": v, "role": "admin" if str(k).lower() == "admin" else "staff"}
+            else:
+                role = str(v.get("role", "staff")).lower()
+                out[str(k)] = {"password": str(v["password"]), "role": role if role in ROLES else "viewer"}
+        return out
     except Exception:
         return {}
 
 
+@st.cache_resource
+def auth_store():
+    return {"fails": {}, "locks": {}, "log": []}
+
+
+def now_txt():
+    return pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+if st.session_state.get("user") and time.time() - st.session_state.get("last", time.time()) > IDLE_SECS:
+    st.session_state["user"] = None
+    st.session_state["expired"] = True
+st.session_state["last"] = time.time()
+
 if st.session_state.get("user") is None:
     st.title("Supermarket Sales & Data Analysis")
+    if st.session_state.pop("expired", False):
+        st.info("You were signed out after 30 minutes of inactivity.")
     users = get_users()
     if not users:
         st.error("No users set up yet. Add a [users] section in Secrets (see README).")
@@ -42,24 +89,58 @@ if st.session_state.get("user") is None:
         p = st.text_input("Password", type="password")
         go = st.form_submit_button("Sign in")
     if go:
-        if u in users and hmac.compare_digest(users[u].encode(), p.encode()):
-            st.session_state["user"] = u
+        store, key, now = auth_store(), u.strip().lower(), time.time()
+        if now < store["locks"].get(key, 0):
+            mins = int((store["locks"][key] - now) // 60) + 1
+            st.error(f"Too many wrong attempts. Try again in about {mins} minute(s).")
+        elif u in users and check_pw(users[u]["password"], p):
+            store["fails"].pop(key, None)
+            store["log"].append((now_txt(), u, "success"))
+            st.session_state.update(user=u, role=users[u]["role"], last=now)
             st.rerun()
         else:
+            n = store["fails"].get(key, 0) + 1
+            store["log"].append((now_txt(), u, "failed"))
+            del store["log"][:-200]
+            if n >= MAX_FAILS:
+                store["locks"][key], store["fails"][key] = now + LOCK_SECS, 0
+            else:
+                store["fails"][key] = n
+            if len(store["fails"]) > 500:
+                store["fails"].clear()
             st.error("Wrong username or password")
     st.stop()
 
 user = st.session_state["user"]
-st.sidebar.write(f"Signed in as **{user}**")
+role = st.session_state.get("role", "viewer")
+can_add, is_admin = role in ("admin", "staff"), role == "admin"
+st.sidebar.write(f"Signed in as **{user}** ({role})")
 if st.sidebar.button("Sign out"):
     st.session_state["user"] = None
     st.rerun()
+
+if is_admin:
+    with st.sidebar.expander("Admin: security tools"):
+        st.caption("Make a secure (hashed) password to paste into Secrets.")
+        nu = st.text_input("Username", key="hu")
+        npw = st.text_input("New password", type="password", key="hp")
+        nr = st.selectbox("Role", list(ROLES), key="hr")
+        if nu and npw:
+            st.code(f'[users."{nu}"]\npassword = "{make_hash(npw)}"\nrole = "{nr}"', language="toml")
+            st.caption("Paste into Settings > Secrets in place of that user's old lines, then Save.")
+        plain = [k for k, v in get_users().items() if not v["password"].startswith("pbkdf2$")]
+        if plain:
+            st.warning("Plain-text passwords in Secrets: " + ", ".join(plain))
+        log = auth_store()["log"]
+        if log:
+            st.dataframe(pd.DataFrame(log[::-1][:20], columns=["Time", "User", "Result"]))
 
 st.title("Supermarket Sales & Data Analysis")
 
 
 def show(fig, key):
     fig.update_layout(margin=dict(l=10, r=10, t=50, b=10), legend_title_text="")
+    fig.update_yaxes(automargin=True)
     try:
         st.plotly_chart(fig, width="stretch", key=key)
     except TypeError:
@@ -148,6 +229,7 @@ c_pay = pick("Payment method", ["payment", "pay"])
 c_rate = pick("Rating", ["rating", "rate"])
 c_prof = pick("Profit / gross income", ["income", "profit", "margin"])
 c_seg = pick("Segment / customer type", ["segment", "customer type", "ship mode", "gender"])
+c_item = pick("Item / product name (for top & bottom)", ["product name", "item name", "sub-category", "sub category"])
 dayfirst = st.sidebar.checkbox("Dates are day-first (31/12/2026)", value=True)
 
 def has(src, col):
@@ -160,7 +242,7 @@ def map_df(src):
     out = pd.DataFrame({"Sales": pd.to_numeric(src[c_sales].astype(str).str.replace(",", ""), errors="coerce")})
     if has(src, c_date):
         out["Date"] = pd.to_datetime(src[c_date], errors="coerce", dayfirst=dayfirst)
-    for name, col in [("Product", c_prod), ("Branch", c_br), ("Payment", c_pay), ("Segment", c_seg)]:
+    for name, col in [("Product", c_prod), ("Branch", c_br), ("Payment", c_pay), ("Segment", c_seg), ("Item", c_item)]:
         if has(src, col):
             out[name] = src[col].astype(str)
     if has(src, c_rate):
@@ -199,7 +281,7 @@ def render_dashboard(d, p):
         st.info("No rows to show.")
         return
     kpis(d)
-    t1, t2, t3, t4 = st.tabs(["Overview", "Trends", "Profit & mix", "Data"])
+    t1, t2, t3, t4, t5 = st.tabs(["Overview", "Trends", "Profit & mix", "Top & bottom", "Data"])
 
     with t1:
         a, b = st.columns(2)
@@ -279,10 +361,31 @@ def render_dashboard(d, p):
                             color_discrete_sequence=PALETTE), p + "m4")
 
     with t4:
+        key_col = "Item" if "Item" in d else ("Product" if "Product" in d else None)
+        if key_col is None:
+            st.info("Pick a Product / category column in the sidebar.")
+        else:
+            opts = ["Sales"] + (["Profit"] if "Profit" in d and d["Profit"].notna().any() else [])
+            c1, c2 = st.columns(2)
+            metric = c1.radio("Rank by", opts, horizontal=True, key=p + "rk")
+            n = c2.slider("How many", 5, 20, 10, key=p + "rn")
+            g = d.groupby(key_col)[metric].sum().sort_values()
+            a, b = st.columns(2)
+            with a:
+                show(px.bar(g.tail(n).reset_index(), x=metric, y=key_col, orientation="h",
+                            title=f"Top {n} by {metric.lower()}",
+                            color_discrete_sequence=[PALETTE[0]]), p + "tb1")
+            with b:
+                show(px.bar(g.head(n).reset_index(), x=metric, y=key_col, orientation="h",
+                            title=f"Bottom {n} by {metric.lower()}",
+                            color_discrete_sequence=[PALETTE[3]]), p + "tb2")
+
+    with t5:
         st.write(f"{len(d):,} rows")
         st.dataframe(d.head(500))
-        st.download_button("Download data (CSV)", d.to_csv(index=False).encode("utf-8"),
-                           "filtered_sales.csv", "text/csv", key=p + "dl")
+        if st.session_state.get("role") == "admin":
+            st.download_button("Download data (CSV)", d.to_csv(index=False).encode("utf-8"),
+                               "filtered_sales.csv", "text/csv", key=p + "dl")
 
 
 # ---------- Sidebar view options ----------
@@ -291,27 +394,59 @@ if d.empty:
     st.stop()
 
 d_full = d
-st.sidebar.header("3. View")
-if "Branch" in d:
-    sel = st.sidebar.multiselect("Filter branch", sorted(d["Branch"].unique()), sorted(d["Branch"].unique()))
-    d = d[d["Branch"].isin(sel)]
-inc = st.sidebar.checkbox("Include new records in Overall", value=False)
-
 rec_raw = load_rec()
 rec_d = map_df(rec_raw) if not rec_raw.empty else pd.DataFrame()
-d_all = d
-if inc and not rec_d.empty:
-    d_all = pd.concat([d, rec_d], ignore_index=True)
-    for name in ("Product", "Branch", "Segment"):
-        if name in d_all:
-            d_all[name] = d_all[name].fillna("Unknown").astype(str)
+st.sidebar.header("3. Filters")
+inc = st.sidebar.checkbox("Include new records in Overall", value=False)
+pool = pd.concat([d, rec_d], ignore_index=True) if inc and not rec_d.empty else d
+for name in ("Product", "Branch", "Segment", "Item"):
+    if name in pool:
+        pool[name] = pool[name].fillna("Unknown").astype(str)
 
-tab_all, tab_new = st.tabs(["Overall", "New records"])
+d_all = pool
+if "Date" in pool and pool["Date"].notna().any():
+    lo, hi = pool["Date"].min().date(), pool["Date"].max().date()
+    rng = st.sidebar.date_input("Date range", (lo, hi), min_value=lo, max_value=hi)
+    if isinstance(rng, (tuple, list)) and len(rng) == 2 and (rng[0], rng[1]) != (lo, hi):
+        d_all = d_all[(d_all["Date"] >= pd.Timestamp(rng[0])) &
+                      (d_all["Date"] < pd.Timestamp(rng[1]) + pd.Timedelta(days=1))]
+for label, col in [("Region / branch", "Branch"), ("Category", "Product"), ("Segment", "Segment")]:
+    if col in pool and pool[col].nunique() <= 60:
+        opts = sorted(pool[col].unique())
+        sel = st.sidebar.multiselect(label, opts, opts)
+        d_all = d_all[d_all[col].isin(sel)]
+
+tab_all, tab_search, tab_new = st.tabs(["Overall", "Search", "New records"])
 
 # ---------- Section 1: Overall (your uploaded data) ----------
 with tab_all:
     st.caption("Analysis of your main sales file" + (" plus the new records." if inc else "."))
     render_dashboard(d_all, "a")
+
+# ---------- Search ----------
+with tab_search:
+    src_name = st.radio("Search in", ["Main data", "New records"], horizontal=True)
+    base = df if src_name == "Main data" else rec_raw
+    q = st.text_input("Search any word (customer, product, city, order ID...)")
+    if base.empty:
+        st.info("Nothing to search here yet.")
+    else:
+        res = base
+        if q.strip():
+            mask = base.astype(str).apply(
+                lambda col_: col_.str.contains(q.strip(), case=False, regex=False, na=False)).any(axis=1)
+            res = base[mask]
+        c1, c2 = st.columns(2)
+        c1.metric("Matching rows", f"{len(res):,}")
+        if c_sales in res.columns:
+            c2.metric("Total sales of these rows",
+                      f"{pd.to_numeric(res[c_sales].astype(str).str.replace(',', ''), errors='coerce').sum():,.0f}")
+        st.dataframe(res.head(500))
+        if len(res) > 500:
+            st.caption("Showing the first 500 rows.")
+        if is_admin:
+            st.download_button("Download these rows (CSV)", res.to_csv(index=False).encode("utf-8"),
+                               "search_results.csv", "text/csv", key="dlsearch")
 
 # ---------- Section 2: New records (entered here) ----------
 NEW_OPT = "+ Add new..."
@@ -396,7 +531,10 @@ with tab_new:
         st.success(msg)
     st.subheader("Add a new record")
     st.caption("The form uses the same columns as your main data. Row ID and Order ID are filled in automatically.")
-    entry_form()
+    if can_add:
+        entry_form()
+    else:
+        st.info("Your account is view-only, so adding records is turned off.")
 
     st.divider()
     st.subheader("Records entered so far")
@@ -424,10 +562,11 @@ with tab_new:
             show(px.bar(day, x="Date", y="Sales", title="New records: daily sales",
                         color_discrete_sequence=[PALETTE[0]]), "nd1")
         st.dataframe(rec_raw.iloc[::-1])
-        b1, b2 = st.columns(2)
-        b1.download_button("Download records (CSV)", rec_raw.to_csv(index=False).encode("utf-8"),
-                           "new_records.csv", "text/csv", key="dlrec")
-        if b2.button("Undo last entry"):
-            rec_raw.iloc[:-1].to_csv(REC, index=False)
-            st.session_state["flash"] = "Last entry removed."
-            st.rerun()
+        if is_admin:
+            b1, b2 = st.columns(2)
+            b1.download_button("Download records (CSV)", rec_raw.to_csv(index=False).encode("utf-8"),
+                               "new_records.csv", "text/csv", key="dlrec")
+            if b2.button("Undo last entry"):
+                rec_raw.iloc[:-1].to_csv(REC, index=False)
+                st.session_state["flash"] = "Last entry removed."
+                st.rerun()
