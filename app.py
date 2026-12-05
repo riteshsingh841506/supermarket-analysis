@@ -1,4 +1,6 @@
 import glob
+import hmac
+import os
 
 import numpy as np
 import pandas as pd
@@ -7,8 +9,44 @@ import streamlit as st
 from sklearn.linear_model import LinearRegression
 
 st.set_page_config(page_title="Supermarket Sales Analysis", layout="wide")
-st.title("Supermarket Sales & Data Analysis")
 NONE = "(none)"
+REC = "records/daily_records.csv"
+REC_COLS = ["Date", "Region", "Category", "Sales", "Profit", "Entered by"]
+
+# ---------- Sign in ----------
+def get_users():
+    try:
+        return {str(k): str(v) for k, v in st.secrets["users"].items()}
+    except Exception:
+        return {}
+
+
+if st.session_state.get("user") is None:
+    st.title("Supermarket Sales & Data Analysis")
+    users = get_users()
+    if not users:
+        st.error("No users set up yet. Add a [users] section in Secrets (see README).")
+        st.stop()
+    with st.form("login"):
+        st.subheader("Sign in")
+        u = st.text_input("Username")
+        p = st.text_input("Password", type="password")
+        go = st.form_submit_button("Sign in")
+    if go:
+        if u in users and hmac.compare_digest(users[u].encode(), p.encode()):
+            st.session_state["user"] = u
+            st.rerun()
+        else:
+            st.error("Wrong username or password")
+    st.stop()
+
+user = st.session_state["user"]
+st.sidebar.write(f"Signed in as **{user}**")
+if st.sidebar.button("Sign out"):
+    st.session_state["user"] = None
+    st.rerun()
+
+st.title("Supermarket Sales & Data Analysis")
 
 
 def demo():
@@ -36,7 +74,7 @@ def guess(cols, words):
 st.sidebar.header("1. Data")
 up = st.sidebar.file_uploader("Upload sales CSV", type="csv")
 no_header = st.sidebar.checkbox("My file has no header row")
-found = sorted(glob.glob("data/*.csv"))
+found = sorted(glob.glob("data/*.csv") + glob.glob("*.csv"))
 src = up if up is not None else (found[0] if found else None)
 use_demo = st.sidebar.checkbox("Use sample data", value=src is None)
 
@@ -93,6 +131,44 @@ if c_prof != NONE:
     d["Profit"] = pd.to_numeric(df[c_prof].astype(str).str.replace(",", ""), errors="coerce")
 d = d.dropna(subset=["Sales"])
 
+# ---------- Daily records (live entry) ----------
+cats = sorted(d["Product"].unique()) if "Product" in d else []
+regs = sorted(d["Branch"].unique()) if "Branch" in d else []
+st.sidebar.header("3. Daily record")
+with st.sidebar.form("add", clear_on_submit=True):
+    dt = st.date_input("Date", pd.Timestamp.today())
+    cat = st.selectbox("Category", cats + ["Other"])
+    cat_new = st.text_input("New category (optional)")
+    reg = st.selectbox("Region / branch", regs + ["Other"])
+    reg_new = st.text_input("New region (optional)")
+    sales_in = st.number_input("Sales amount", min_value=0.0, step=1.0)
+    profit_in = st.number_input("Profit", step=1.0)
+    saved = st.form_submit_button("Save record")
+if saved:
+    if sales_in <= 0:
+        st.sidebar.error("Enter a sales amount above 0")
+    else:
+        row = {"Date": pd.Timestamp(dt), "Region": reg_new.strip() or reg,
+               "Category": cat_new.strip() or cat, "Sales": sales_in,
+               "Profit": profit_in, "Entered by": user}
+        os.makedirs("records", exist_ok=True)
+        pd.DataFrame([row], columns=REC_COLS).to_csv(
+            REC, mode="a", header=not os.path.exists(REC), index=False)
+        st.rerun()
+
+if os.path.exists(REC):
+    rec = pd.read_csv(REC, parse_dates=["Date"])
+    if not rec.empty:
+        r = pd.DataFrame({"Sales": rec["Sales"], "Date": rec["Date"],
+                          "Product": rec["Category"].astype(str),
+                          "Branch": rec["Region"].astype(str), "Profit": rec["Profit"]})
+        d = pd.concat([d, r], ignore_index=True)
+        for name in ("Product", "Branch"):
+            d[name] = d[name].fillna("Unknown").astype(str)
+        st.sidebar.caption(f"{len(rec)} daily record(s) included")
+    with st.expander("Daily records entered so far"):
+        st.dataframe(rec.sort_values("Date", ascending=False))
+
 if d.empty:
     st.error("No numbers found in the Sales column. Pick a different column in the sidebar.")
     st.stop()
@@ -113,8 +189,8 @@ L, R = st.columns(2)
 if "Product" in d:
     t = d.groupby("Product")["Sales"].sum().sort_values().tail(15).reset_index()
     L.plotly_chart(px.bar(t, x="Sales", y="Product", orientation="h", title="Revenue by product"), use_container_width=True)
-if "Payment" in d:
-    R.plotly_chart(px.pie(d, names="Payment", values="Sales", title="Payment methods"), use_container_width=True)
+if "Payment" in d and d["Payment"].notna().any():
+    R.plotly_chart(px.pie(d.dropna(subset=["Payment"]), names="Payment", values="Sales", title="Payment methods"), use_container_width=True)
 if "Branch" in d:
     t = d.groupby("Branch")["Sales"].sum().reset_index()
     L.plotly_chart(px.bar(t, x="Branch", y="Sales", title="Revenue by branch"), use_container_width=True)
