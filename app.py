@@ -150,29 +150,33 @@ c_prof = pick("Profit / gross income", ["income", "profit", "margin"])
 c_seg = pick("Segment / customer type", ["segment", "customer type", "ship mode", "gender"])
 dayfirst = st.sidebar.checkbox("Dates are day-first (31/12/2026)", value=True)
 
-d = pd.DataFrame({"Sales": pd.to_numeric(df[c_sales].astype(str).str.replace(",", ""), errors="coerce")})
-if c_date != NONE:
-    d["Date"] = pd.to_datetime(df[c_date], errors="coerce", dayfirst=dayfirst)
-for name, col in [("Product", c_prod), ("Branch", c_br), ("Payment", c_pay), ("Segment", c_seg)]:
-    if col != NONE:
-        d[name] = df[col].astype(str)
-if c_rate != NONE:
-    d["Rating"] = pd.to_numeric(df[c_rate], errors="coerce")
-if c_prof != NONE:
-    d["Profit"] = pd.to_numeric(df[c_prof].astype(str).str.replace(",", ""), errors="coerce")
-d = d.dropna(subset=["Sales"])
+def has(src, col):
+    return col != NONE and col in src.columns
+
+
+def map_df(src):
+    if not has(src, c_sales):
+        return pd.DataFrame({"Sales": pd.Series(dtype=float)})
+    out = pd.DataFrame({"Sales": pd.to_numeric(src[c_sales].astype(str).str.replace(",", ""), errors="coerce")})
+    if has(src, c_date):
+        out["Date"] = pd.to_datetime(src[c_date], errors="coerce", dayfirst=dayfirst)
+    for name, col in [("Product", c_prod), ("Branch", c_br), ("Payment", c_pay), ("Segment", c_seg)]:
+        if has(src, col):
+            out[name] = src[col].astype(str)
+    if has(src, c_rate):
+        out["Rating"] = pd.to_numeric(src[c_rate], errors="coerce")
+    if has(src, c_prof):
+        out["Profit"] = pd.to_numeric(src[c_prof].astype(str).str.replace(",", ""), errors="coerce")
+    return out.dropna(subset=["Sales"])
+
+
+d = map_df(df)
 
 # ---------- Helpers for the two sections ----------
-def rec_to_d(rec):
-    return pd.DataFrame({"Sales": rec["Sales"], "Date": rec["Date"],
-                         "Product": rec["Category"].astype(str),
-                         "Branch": rec["Region"].astype(str), "Profit": rec["Profit"]})
-
-
 def load_rec():
     if os.path.exists(REC):
-        return pd.read_csv(REC, parse_dates=["Date"])
-    return pd.DataFrame(columns=REC_COLS)
+        return pd.read_csv(REC)
+    return pd.DataFrame()
 
 
 def kpis(d):
@@ -293,10 +297,11 @@ if "Branch" in d:
     d = d[d["Branch"].isin(sel)]
 inc = st.sidebar.checkbox("Include new records in Overall", value=False)
 
-rec = load_rec()
+rec_raw = load_rec()
+rec_d = map_df(rec_raw) if not rec_raw.empty else pd.DataFrame()
 d_all = d
-if inc and not rec.empty:
-    d_all = pd.concat([d, rec_to_d(rec)], ignore_index=True)
+if inc and not rec_d.empty:
+    d_all = pd.concat([d, rec_d], ignore_index=True)
     for name in ("Product", "Branch", "Segment"):
         if name in d_all:
             d_all[name] = d_all[name].fillna("Unknown").astype(str)
@@ -309,65 +314,120 @@ with tab_all:
     render_dashboard(d_all, "a")
 
 # ---------- Section 2: New records (entered here) ----------
+NEW_OPT = "+ Add new..."
+frag = getattr(st, "fragment", None) or (lambda f: f)
+
+
+def kind_of(col):
+    s_ = df[col].dropna()
+    name = str(col).lower()
+    n, u = len(s_), s_.nunique()
+    if "date" in name or pd.api.types.is_datetime64_any_dtype(s_):
+        return "date"
+    if pd.api.types.is_numeric_dtype(s_):
+        if n and u == n and ("id" in name or "index" in name or name.endswith("no")):
+            return "auto_num"
+        return "int" if pd.api.types.is_integer_dtype(s_) else "float"
+    if n and u > 0.3 * n and name.endswith("id"):
+        return "auto_text"
+    if u <= 2500 and u < 0.5 * max(n, 1):
+        return "select"
+    return "text"
+
+
+@frag
+def entry_form():
+    v = st.session_state.get("form_v", 0)
+    form_cols = list(df.columns)
+    if len(form_cols) > 30:
+        form_cols = [c for c in [c_sales, c_date, c_prod, c_br, c_pay, c_seg, c_rate, c_prof] if c != NONE]
+    ui = st.columns(3)
+    vals, j = {}, 0
+    for col in form_cols:
+        kind = kind_of(col)
+        key = f"nr{v}_{col}"
+        s_ = df[col].dropna()
+        if kind == "auto_num":
+            nxt = s_.max()
+            if not rec_raw.empty and col in rec_raw:
+                nxt = max(nxt, pd.to_numeric(rec_raw[col], errors="coerce").max())
+            vals[col] = int(nxt) + 1
+            continue
+        box = ui[j % 3]
+        j += 1
+        with box:
+            if kind == "date":
+                vals[col] = st.date_input(col, pd.Timestamp.today(), key=key).strftime("%Y-%m-%d")
+            elif kind == "int":
+                med = s_.median() if len(s_) else 0
+                dflt = 0 if col == c_sales else max(1, int(round(med))) if med == med else 0
+                vals[col] = int(st.number_input(col, value=int(dflt), step=1, key=key))
+            elif kind == "float":
+                vals[col] = float(st.number_input(col, value=0.0, step=0.01, format="%.2f", key=key,
+                                                  min_value=0.0 if col == c_sales else None))
+            elif kind == "auto_text":
+                vals[col] = st.text_input(col, f"NEW-{pd.Timestamp.now():%Y%m%d%H%M%S}", key=key)
+            elif kind == "select":
+                opts = sorted(s_.astype(str).unique()) + [NEW_OPT]
+                pick_ = st.selectbox(col, opts, key=key)
+                vals[col] = st.text_input(f"New {col}", key=key + "_new") if pick_ == NEW_OPT else pick_
+            else:
+                vals[col] = st.text_input(col, key=key)
+    if st.button("Save record", type="primary", key=f"save{v}"):
+        sales_val = vals.get(c_sales, 1)
+        if isinstance(sales_val, (int, float)) and sales_val <= 0:
+            st.error(f"Enter a value above 0 in {c_sales}.")
+            return
+        row = dict(vals)
+        row["Entered by"] = user
+        row["Entered at"] = f"{pd.Timestamp.now():%Y-%m-%d %H:%M:%S}"
+        new = pd.DataFrame([row])
+        out = pd.concat([pd.read_csv(REC), new], ignore_index=True) if os.path.exists(REC) else new
+        os.makedirs("records", exist_ok=True)
+        out.to_csv(REC, index=False)
+        st.session_state["form_v"] = v + 1
+        st.session_state["flash"] = "Record saved."
+        st.rerun()
+
+
 with tab_new:
     msg = st.session_state.pop("flash", None)
     if msg:
         st.success(msg)
     st.subheader("Add a new record")
-    cats = sorted(d_full["Product"].unique()) if "Product" in d_full else []
-    regs = sorted(d_full["Branch"].unique()) if "Branch" in d_full else []
-    with st.form("add", clear_on_submit=True):
-        c1, c2, c3 = st.columns(3)
-        dt = c1.date_input("Date", pd.Timestamp.today())
-        cat = c2.selectbox("Category", cats + ["Other"])
-        cat_new = c2.text_input("New category (optional)")
-        reg = c3.selectbox("Region / branch", regs + ["Other"])
-        reg_new = c3.text_input("New region (optional)")
-        c4, c5 = st.columns(2)
-        sales_in = c4.number_input("Sales amount", min_value=0.0, step=1.0)
-        profit_in = c5.number_input("Profit", step=1.0)
-        saved = st.form_submit_button("Save record")
-    if saved:
-        if sales_in <= 0:
-            st.error("Enter a sales amount above 0.")
-        else:
-            row = {"Date": pd.Timestamp(dt), "Region": reg_new.strip() or reg,
-                   "Category": cat_new.strip() or cat, "Sales": sales_in,
-                   "Profit": profit_in, "Entered by": user}
-            os.makedirs("records", exist_ok=True)
-            pd.DataFrame([row], columns=REC_COLS).to_csv(
-                REC, mode="a", header=not os.path.exists(REC), index=False)
-            st.session_state["flash"] = "Record saved."
-            st.rerun()
+    st.caption("The form uses the same columns as your main data. Row ID and Order ID are filled in automatically.")
+    entry_form()
 
     st.divider()
     st.subheader("Records entered so far")
-    if rec.empty:
+    if rec_raw.empty or rec_d.empty:
         st.info("No records yet. Save your first record above.")
     else:
-        r = rec_to_d(rec)
         c = st.columns(4)
-        c[0].metric("Records", f"{len(rec):,}")
-        c[1].metric("Total sales", f"{rec['Sales'].sum():,.0f}")
-        c[2].metric("Total profit", f"{rec['Profit'].sum():,.0f}")
-        last = rec["Date"].max()
-        c[3].metric("Last entry date", str(last.date()) if pd.notna(last) else "n/a")
+        c[0].metric("Records", f"{len(rec_raw):,}")
+        c[1].metric("Total sales", f"{rec_d['Sales'].sum():,.0f}")
+        if "Profit" in rec_d:
+            c[2].metric("Total profit", f"{rec_d['Profit'].sum():,.0f}")
+        if "Date" in rec_d and rec_d["Date"].notna().any():
+            c[3].metric("Last entry date", str(rec_d["Date"].max().date()))
         a, b = st.columns(2)
-        with a:
-            donut(r, "Product", "New records: share by category", "nc1")
-        with b:
-            t = r.groupby("Branch")["Sales"].sum().reset_index()
-            show(px.bar(t, x="Branch", y="Sales", title="New records: sales by region",
-                        color_discrete_sequence=[PALETTE[1]]), "nb1")
-        day = r.dropna(subset=["Date"]).groupby(r["Date"].dt.normalize())["Sales"].sum().reset_index()
-        if not day.empty:
+        if "Product" in rec_d:
+            with a:
+                donut(rec_d, "Product", "New records: share by category", "nc1")
+        if "Branch" in rec_d:
+            with b:
+                t = rec_d.groupby("Branch")["Sales"].sum().reset_index()
+                show(px.bar(t, x="Branch", y="Sales", title="New records: sales by region",
+                            color_discrete_sequence=[PALETTE[1]]), "nb1")
+        if "Date" in rec_d and rec_d["Date"].notna().any():
+            day = rec_d.dropna(subset=["Date"]).groupby(rec_d["Date"].dt.normalize())["Sales"].sum().reset_index()
             show(px.bar(day, x="Date", y="Sales", title="New records: daily sales",
                         color_discrete_sequence=[PALETTE[0]]), "nd1")
-        st.dataframe(rec.sort_values("Date", ascending=False))
+        st.dataframe(rec_raw.iloc[::-1])
         b1, b2 = st.columns(2)
-        b1.download_button("Download records (CSV)", rec.to_csv(index=False).encode("utf-8"),
-                           "daily_records.csv", "text/csv", key="dlrec")
+        b1.download_button("Download records (CSV)", rec_raw.to_csv(index=False).encode("utf-8"),
+                           "new_records.csv", "text/csv", key="dlrec")
         if b2.button("Undo last entry"):
-            rec.iloc[:-1].to_csv(REC, index=False)
+            rec_raw.iloc[:-1].to_csv(REC, index=False)
             st.session_state["flash"] = "Last entry removed."
             st.rerun()
